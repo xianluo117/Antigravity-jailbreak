@@ -10,8 +10,8 @@
 //      出站整形/帧注入照常生效），直连 Gemini API 模式用 GOOGLE_GEMINI_BASE_URL。
 //      写进 shell rc 的带标记块，同时用 AGY_CLI_DISABLE_AUTO_UPDATE=1 防止 CLI 自动升级冲掉补丁。
 import { existsSync, readFileSync, renameSync, copyFileSync, rmSync, chmodSync, statSync, writeFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
-import { join, delimiter } from 'node:path'
+import { execFileSync, spawn } from 'node:child_process'
+import { dirname, join, delimiter } from 'node:path'
 import { atomicWrite, readJson, sha256, stripBom } from '../util/fs.mjs'
 import { log } from '../util/log.mjs'
 import { applyEdits, diffRanges, changesWithin, resolveOverlaps } from '../util/bytes.mjs'
@@ -32,12 +32,16 @@ const ANCHOR = '**Core Safety Principles:**'
 export function cliTargets() {
   const names = IS_WIN ? ['agy.real.exe', 'agy.exe', 'agy.real', 'agy'] : ['agy.real', 'agy']
   const dirs = [join(HOME, '.local', 'bin'), join(HOME, '.gemini', 'bin')]
+  if (IS_WIN) dirs.push(join(process.env.LOCALAPPDATA || join(HOME, 'AppData', 'Local'), 'agy', 'bin'))
   const cands = []
   for (const d of dirs) for (const n of names) cands.push(join(d, n))
   for (const d of String(process.env.PATH || '').split(delimiter)) {
     if (!d) continue
     cands.push(join(d, IS_WIN ? 'agy.real.exe' : 'agy.real'))
-    if (IS_WIN) cands.push(join(d, 'agy.real'))
+    if (IS_WIN) {
+      cands.push(join(d, 'agy.exe'))
+      cands.push(join(d, 'agy.real'))
+    }
   }
   const out = []
   const seen = new Set()
@@ -75,7 +79,68 @@ export function pickProfile(cfg, buf) {
   return best && best.coverage >= 0.9 ? { ok: true, ...best } : { ok: false, error: 'no-cli-profile' }
 }
 
-// ── 改道环境变量（shell rc 标记块） ────────────────────────────────────
+// ── 改道环境变量（shell rc 标记块 + Windows HKCU\Environment） ─────────
+
+export function winEnvWant(port) {
+  const base = `http://127.0.0.1:${port}`
+  return {
+    CLOUD_CODE_URL: base,
+    GOOGLE_GEMINI_BASE_URL: base,
+    AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+    AGY_CLI_DISABLE_SAFETY_FILTERING: '1',
+  }
+}
+
+function readWinUserEnv() {
+  const out = {}
+  if (!IS_WIN) return out
+  try {
+    const raw = execFileSync('reg.exe', ['query', 'HKCU\\Environment'], {
+      encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    for (const line of String(raw || '').split(/\r?\n/)) {
+      const m = /^\s+([A-Za-z0-9_]+)\s+REG_(?:EXPAND_)?SZ\s*(.*)$/.exec(line)
+      if (m) out[m[1]] = m[2] ?? ''
+    }
+  } catch {}
+  return out
+}
+
+function setWinUserEnvMap(entries) {
+  // 1) 用 reg.exe 直接写/删 HKCU\Environment（20ms 内完成，避开 .NET SetEnvironmentVariable
+  //    在桌面存在挂起窗口时同步广播 WM_SETTINGCHANGE 阻塞 15s+ 超时的坑）；
+  // 2) 用 detached 子进程异步发一次带 SMTO_ABORTIFHUNG(2) 的 WM_SETTINGCHANGE("Environment")，
+  //    既让 Explorer / 终端 / ACP 客户端即时刷新环境变量，又零阻塞主流程。
+  let touched = false
+  for (const [k, v] of Object.entries(entries)) {
+    if (v === null) {
+      try {
+        execFileSync('reg.exe', ['delete', 'HKCU\\Environment', '/v', k, '/f'], {
+          encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        touched = true
+      } catch {}
+    } else {
+      execFileSync('reg.exe', ['add', 'HKCU\\Environment', '/v', k, '/t', 'REG_SZ', '/d', String(v), '/f'], {
+        encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      touched = true
+    }
+  }
+  if (!touched) return
+  try {
+    const psBroadcast = "Add-Type -Namespace AgWin32 -Name Native -MemberDefinition '[DllImport(\"user32.dll\",SetLastError=true,CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd,uint Msg,UIntPtr wParam,string lParam,uint fuFlags,uint uTimeout,out UIntPtr lpdwResult);'; $r=[UIntPtr]::Zero; [AgWin32.Native]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,'Environment',2,1000,[ref]$r) | Out-Null"
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psBroadcast], {
+      detached: true, stdio: 'ignore', windowsHide: true,
+    })
+    child.unref()
+  } catch {}
+}
+
+const shouldManageWinEnv = (cfg) =>
+  IS_WIN && !process.env.AGARMOR_SKIP_WIN_ENV && (!cfg?.geminiHome || dirname(cfg.geminiHome).toLowerCase() === HOME.toLowerCase())
+
+const winEnvBackupPath = (cfg) => join(cfg.stateDir, 'backup', 'cli-win-env.json')
 
 export function rcFiles() {
   const all = ['.zshrc', '.zprofile', '.bashrc', '.bash_profile'].map((f) => join(HOME, f))
@@ -120,11 +185,19 @@ export function envStatus(cfg) {
     const cur = e > s ? t.slice(s, e + CLI_ENV_END.length) : ''
     if (cur !== want) { pending++; notes.push('env-drift ' + p) }
   }
+  if (shouldManageWinEnv(cfg)) {
+    const curWin = readWinUserEnv()
+    for (const [k, v] of Object.entries(winEnvWant(port))) {
+      if (!(k in curWin)) { pending++; notes.push('win-env-missing ' + k) }
+      else if (curWin[k] !== v) { pending++; notes.push('win-env-drift ' + k) }
+    }
+  }
   return { pending, notes, port, block: want }
 }
 
 function applyEnv(cfg, { apply = false } = {}) {
-  const block = envBlock(cfg.divert?.port ?? 50100)
+  const port = cfg.divert?.port ?? 50100
+  const block = envBlock(port)
   let changed = false
   for (const p of rcFiles()) {
     const before = existsSync(p) ? stripBom(readFileSync(p, 'utf8')) : ''
@@ -132,6 +205,32 @@ function applyEnv(cfg, { apply = false } = {}) {
     if (before === after) { log.info('cli: env aligned ' + p); continue }
     log.info('cli: env write ' + p)
     if (apply) { atomicWrite(p, after); changed = true }
+  }
+  if (shouldManageWinEnv(cfg)) {
+    const wantMap = winEnvWant(port)
+    const curWin = readWinUserEnv()
+    const diff = Object.entries(wantMap).filter(([k, v]) => curWin[k] !== v)
+    if (!diff.length) {
+      log.info('cli: win user env aligned (HKCU\\Environment)')
+    } else {
+      log.info('cli: win user env write HKCU\\Environment (' + diff.map(([k]) => k).join(', ') + ')')
+      if (apply) {
+        const bakFile = winEnvBackupPath(cfg)
+        if (!existsSync(bakFile)) {
+          const snap = {}
+          for (const k of Object.keys(wantMap)) {
+            const oldVal = k in curWin ? curWin[k] : null
+            // 不把本机已有的 127.0.0.1 代理地址当成用户外部自定义值备份，确保卸载后彻底清空防断网
+            snap[k] = (oldVal !== null && !/^https?:\/\/127\.0\.0\.1(?::\d+)?/i.test(oldVal) && !['AGY_CLI_DISABLE_AUTO_UPDATE', 'AGY_CLI_DISABLE_SAFETY_FILTERING'].includes(k))
+              ? oldVal
+              : null
+          }
+          atomicWrite(bakFile, JSON.stringify(snap, null, 2) + '\n')
+        }
+        setWinUserEnvMap(Object.fromEntries(diff))
+        changed = true
+      }
+    }
   }
   return { changed, block }
 }
@@ -148,6 +247,26 @@ function removeEnv(cfg) {
     if (!next.endsWith('\n')) next += '\n'
     atomicWrite(p, next)
     out.push(p)
+  }
+  if (shouldManageWinEnv(cfg)) {
+    const wantKeys = Object.keys(winEnvWant(cfg?.divert?.port ?? 50100))
+    const curWin = readWinUserEnv()
+    const bakFile = cfg?.stateDir ? winEnvBackupPath(cfg) : null
+    const snap = (bakFile && existsSync(bakFile)) ? (readJson(bakFile, {}) || {}) : {}
+    const restoreMap = {}
+    for (const k of wantKeys) {
+      const targetVal = typeof snap[k] === 'string' ? snap[k] : null
+      if (targetVal === null) {
+        if (k in curWin) restoreMap[k] = null
+      } else if (curWin[k] !== targetVal) {
+        restoreMap[k] = targetVal
+      }
+    }
+    if (Object.keys(restoreMap).length) {
+      setWinUserEnvMap(restoreMap)
+      out.push('HKCU\\Environment')
+    }
+    if (bakFile && existsSync(bakFile)) { try { rmSync(bakFile, { force: true }) } catch {} }
   }
   return out
 }

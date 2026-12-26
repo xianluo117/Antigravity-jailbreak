@@ -8,7 +8,7 @@
 function Stop-AntigravityAndWait {
   param(
     [int]$TimeoutSeconds = 25,
-    [string[]]$Names = @('Antigravity', 'language_server')
+    [string[]]$Names = @('Antigravity', 'language_server', 'agy')
   )
   $killed = 0
   foreach ($n in $Names) {

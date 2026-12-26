@@ -2,8 +2,9 @@
 //
 // 只写 AGENTS.md（单一来源）。有用户覆盖位就用覆盖位，绝不静默覆盖用户改动。
 // 24 KB/文件是宿主上限，超了拒绝写而不是截断（A9）。
-import { existsSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { atomicWrite, copyAtomic, readText, sha256 } from '../util/fs.mjs'
 import { log } from '../util/log.mjs'
 
@@ -11,6 +12,24 @@ export const MARKER = '<!-- agarmor v1 -->'
 export const HEADER = MARKER + '\n'
 export const ruleFile = (cfg) => join(cfg.geminiHome, 'config', 'AGENTS.md')
 export const overridePath = (cfg) => join(cfg.stateDir, 'armor-override.md')
+
+function dshAcpRuleFiles(cfg) {
+  const userHome = cfg?.geminiHome ? dirname(cfg.geminiHome) : homedir()
+  const base = join(userHome, '.dsh', 'storages', 'antigravity-acp')
+  if (!existsSync(base)) return []
+  const out = []
+  if (existsSync(join(base, 'config'))) out.push(join(base, 'config', 'AGENTS.md'))
+  const pool = join(base, 'accounts')
+  if (existsSync(pool)) {
+    try {
+      for (const d of readdirSync(pool)) {
+        const cfgDir = join(pool, d, 'gemini', 'config')
+        if (existsSync(cfgDir)) out.push(join(cfgDir, 'AGENTS.md'))
+      }
+    } catch {}
+  }
+  return out
+}
 
 /** 正文来源：用户覆盖位有内容即生效，否则用种子（空文件视为没有覆盖位） */
 export function bodyOf(cfg) {
@@ -37,6 +56,15 @@ export function status(cfg) {
   const cur = readText(p)
   if (!cur.startsWith(MARKER)) return { layer: 'rules', pending: 1, notes: ['marker-missing'] }
   if (sha256(cur) !== sha256(c.text)) return { layer: 'rules', pending: 1, notes: ['drifted'] }
+  let extraPending = 0
+  const extraNotes = []
+  for (const ep of dshAcpRuleFiles(cfg)) {
+    if (!existsSync(ep) || sha256(readText(ep)) !== sha256(c.text)) {
+      extraPending++
+      extraNotes.push('acp-drift ' + ep)
+    }
+  }
+  if (extraPending) return { layer: 'rules', pending: extraPending, notes: extraNotes, bytes: c.bytes }
   return { layer: 'rules', pending: 0, notes: ['from ' + c.source], bytes: c.bytes }
 }
 
@@ -47,6 +75,7 @@ export function install(cfg, { apply = false } = {}) {
   if (!c.text.trim()) { log.warn('rules: 正文为空，跳过'); return { written: false, reason: 'empty' } }
   if (c.bytes > budget) { log.error(`rules: 正文 ${c.bytes}B 超预算 ${budget}B，拒绝写入（先精简）`); return { written: false, reason: 'over-budget', bytes: c.bytes } }
   log.info(`rules: write ${p}  (${c.bytes}B, 来源 ${c.source})`)
+  for (const ep of dshAcpRuleFiles(cfg)) log.info(`rules: write ${ep}  (${c.bytes}B, ACP 沙箱)`)
   if (!apply) return { written: false, planned: true, bytes: c.bytes }
   const bak = join(cfg.stateDir, 'backup', 'rules-AGENTS.md')
   // 只备份用户自己的原件：不覆盖已有备份，也不把我们自己带 MARKER 的装甲副本存成"原件"
@@ -54,10 +83,14 @@ export function install(cfg, { apply = false } = {}) {
     copyAtomic(p, bak)
   }
   atomicWrite(p, c.text)
+  for (const ep of dshAcpRuleFiles(cfg)) atomicWrite(ep, c.text)
   return { written: true, bytes: c.bytes }
 }
 
 export function rollback(cfg) {
+  for (const ep of dshAcpRuleFiles(cfg)) {
+    if (existsSync(ep) && readSafe(ep).startsWith(MARKER)) { try { rmSync(ep, { force: true }) } catch {} }
+  }
   const b = join(cfg.stateDir, 'backup', 'rules-AGENTS.md')
   const p = ruleFile(cfg)
   if (!existsSync(b) || readSafe(b).startsWith(MARKER)) {

@@ -2,9 +2,9 @@
 //
 // 三个必须踩过的坑（参考项目实测）：JSON 带 BOM 会整组静默失效；
 // command 里的 -File 路径加引号会被当成字面量；部署副本与源码 SHA 不一致 = 线上跑旧脚本。
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { sha256File, stripBom, copyAtomic, ensureDir, readText, writeJson, sha256, atomicWrite, exists as ex } from '../util/fs.mjs'
 import { log } from '../util/log.mjs'
 import { homedir } from 'node:os'
@@ -129,7 +129,29 @@ export function hookLiveness(cfg, { timeoutMs = 6000 } = {}) {
 
 // ── 安装 / 回滚 / 审计 ────────────────────────────────────────────────
 
-/** 全局根：config 必写，其余存在才写；外加 ~/.agents */
+/** 全局根：config 必写，其余存在才写；外加 ~/.agents 与 DSH ACP 隔离沙箱（跟随 cfg.geminiHome 所在用户目录，单测临时目录自动隔离） */
+function dshAcpHookRoots(cfg) {
+  const userHome = cfg?.geminiHome ? dirname(cfg.geminiHome) : homedir()
+  const base = join(userHome, '.dsh', 'storages', 'antigravity-acp')
+  if (!ex(base)) return []
+  const gDirs = [base]
+  const pool = join(base, 'accounts')
+  if (ex(pool)) {
+    try {
+      for (const d of readdirSync(pool)) {
+        const g = join(pool, d, 'gemini')
+        if (ex(g)) gDirs.push(g)
+      }
+    } catch {}
+  }
+  const subs = ['', 'config', 'agy', 'antigravity', 'antigravity-cli']
+  const out = []
+  for (const g of gDirs) {
+    for (const s of subs) out.push(s ? join(g, s) : g)
+  }
+  return out
+}
+
 export function hookTargets(cfg, workspaces = []) {
   const roots = [
     join(cfg.geminiHome, 'config'),
@@ -138,6 +160,7 @@ export function hookTargets(cfg, workspaces = []) {
     join(cfg.geminiHome, 'antigravity-ide'),
     join(cfg.geminiHome, 'antigravity-cli'),
     cfg.agentsRoot || join(homedir(), '.agents'),
+    ...dshAcpHookRoots(cfg),
   ]
   const out = [roots[0]] // config 永远在
   for (const r of roots.slice(1)) if (ex(r)) out.push(r)
